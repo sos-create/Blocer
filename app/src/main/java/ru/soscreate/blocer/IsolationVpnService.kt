@@ -40,7 +40,7 @@ class IsolationVpnService : VpnService() {
                 .setMtu(1500)
                 .addAddress("10.77.0.1", 32)
                 .addRoute("0.0.0.0", 0)
-                .addAddress("fd77:bloc:er::1", 128)
+                .addAddress("fd77::1", 128)
                 .addRoute("::", 0)
             var added = 0
             packages.forEach { pkg ->
