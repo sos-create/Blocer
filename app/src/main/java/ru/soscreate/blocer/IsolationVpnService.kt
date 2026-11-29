@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import java.io.FileInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -15,6 +16,7 @@ class IsolationVpnService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
     private var reader: Thread? = null
     private val running = AtomicBoolean(false)
+    private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -22,18 +24,20 @@ class IsolationVpnService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        // Android can start this service itself in Always-on VPN mode, with a null intent.
         startForeground(NOTIFICATION_ID, notification())
-        val packages = intent?.getStringArrayListExtra(EXTRA_PACKAGES).orEmpty()
+        val packages = if (intent?.hasExtra(EXTRA_PACKAGES) == true) {
+            intent.getStringArrayListExtra(EXTRA_PACKAGES).orEmpty()
+        } else {
+            prefs.getStringSet(KEY_BLOCKED, emptySet()).orEmpty().toList()
+        }
         configureTunnel(packages)
         return START_STICKY
     }
 
     private fun configureTunnel(packages: List<String>) {
         stopTunnelOnly()
-        if (packages.isEmpty()) {
-            stopSelf()
-            return
-        }
         try {
             val builder = Builder()
                 .setSession("Blocer — изоляция приложений")
@@ -42,42 +46,69 @@ class IsolationVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .addAddress("fd77::1", 128)
                 .addRoute("::", 0)
+
+            // With an empty/obsolete list keep a harmless VPN containing only Blocer itself.
+            // This lets Always-on remain connected without routing other apps into the tunnel.
+            val requestedPackages = packages
+                .asSequence()
+                .filter { it.isNotBlank() && it != packageName }
+                .distinct()
+                .toList()
+            val routedPackages = requestedPackages.ifEmpty { listOf(packageName) }
+
             var added = 0
-            packages.forEach { pkg ->
+            routedPackages.forEach { appPackage ->
                 try {
-                    builder.addAllowedApplication(pkg)
+                    builder.addAllowedApplication(appPackage)
                     added++
-                } catch (_: Exception) { }
-            }
-            if (added == 0) {
-                stopSelf()
-                return
-            }
-            tunnel = builder.establish()
-            if (tunnel == null) {
-                stopSelf()
-                return
-            }
-            running.set(true)
-            val fd = tunnel!!.fileDescriptor
-            reader = Thread {
-                val input = FileInputStream(fd)
-                val buffer = ByteArray(32767)
-                try {
-                    while (running.get()) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        // Deliberately discard packets: no packet is forwarded to the network.
-                    }
                 } catch (_: Exception) {
-                } finally {
-                    runCatching { input.close() }
+                    // Ignore apps that have since been uninstalled.
                 }
-            }.apply { name = "Blocer-VpnDrop"; isDaemon = true; start() }
+            }
+            if (added == 0) builder.addAllowedApplication(packageName)
+
+            val established = builder.establish()
+            if (established == null) {
+                setVpnEnabled(false)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
+
+            tunnel = established
+            setVpnEnabled(true)
+
+            val descriptor = established.fileDescriptor
+            running.set(true)
+            reader = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                FileInputStream(descriptor).use { input ->
+                    // MTU is 1500, so a small reusable buffer is enough; read() blocks while idle.
+                    val buffer = ByteArray(2048)
+                    try {
+                        while (running.get()) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            // Deliberately discard packets. No packet is forwarded to the network.
+                        }
+                    } catch (_: Exception) {
+                        // Closing the TUN descriptor while stopping the service is expected.
+                    }
+                }
+            }, "Blocer-VpnDrop").apply {
+                isDaemon = true
+                start()
+            }
         } catch (_: Exception) {
             stopTunnelOnly()
+            setVpnEnabled(false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+    }
+
+    private fun setVpnEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VPN_ENABLED, enabled).apply()
     }
 
     private fun stopTunnelOnly() {
@@ -89,6 +120,7 @@ class IsolationVpnService : VpnService() {
 
     private fun stopFirewall() {
         stopTunnelOnly()
+        setVpnEnabled(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
@@ -127,6 +159,9 @@ class IsolationVpnService : VpnService() {
         const val ACTION_START = "ru.soscreate.blocer.START"
         const val ACTION_STOP = "ru.soscreate.blocer.STOP"
         const val EXTRA_PACKAGES = "packages"
+        private const val PREFS_NAME = "blocer"
+        private const val KEY_BLOCKED = "blocked_packages"
+        private const val KEY_VPN_ENABLED = "vpn_enabled"
         private const val NOTIFICATION_ID = 11
     }
 }
