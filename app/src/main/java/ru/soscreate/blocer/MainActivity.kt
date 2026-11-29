@@ -182,7 +182,14 @@ class MainActivity : Activity() {
             action = IsolationVpnService.ACTION_START
             putStringArrayListExtra(IsolationVpnService.EXTRA_PACKAGES, ArrayList(blocked))
         }
-        startForegroundService(serviceIntent)
+        try {
+            startForegroundService(serviceIntent)
+            // Reflect the launch request immediately; the service clears this flag if setup fails.
+            prefs.edit().putBoolean(KEY_VPN_ENABLED, true).apply()
+        } catch (_: Exception) {
+            prefs.edit().putBoolean(KEY_VPN_ENABLED, false).apply()
+            Toast.makeText(this, "Не удалось запустить VPN-службу.", Toast.LENGTH_LONG).show()
+        }
         updateStatus()
     }
 
