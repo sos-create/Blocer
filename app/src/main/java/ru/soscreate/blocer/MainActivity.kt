@@ -20,16 +20,27 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private lateinit var status: TextView
     private lateinit var list: LinearLayout
-    private val prefs by lazy { getSharedPreferences("blocer", MODE_PRIVATE) }
+    private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
     private val blocked = linkedSetOf<String>()
-    private var vpnActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        blocked.addAll(prefs.getStringSet(KEY_BLOCKED, emptySet()).orEmpty())
+        reloadBlocked()
         buildUi()
         renderList()
         updateStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        reloadBlocked()
+        if (::list.isInitialized) renderList()
+        if (::status.isInitialized) updateStatus()
+    }
+
+    private fun reloadBlocked() {
+        blocked.clear()
+        blocked.addAll(prefs.getStringSet(KEY_BLOCKED, emptySet()).orEmpty())
     }
 
     private fun buildUi() {
@@ -43,7 +54,7 @@ class MainActivity : Activity() {
             setTextColor(0xFF172033.toInt())
         })
         root.addView(TextView(this).apply {
-            text = "Изоляция приложений от сети и быстрый доступ к настройкам разрешений."
+            text = "Изоляция приложений от интернета и быстрый доступ к настройкам разрешений."
             textSize = 14f
             setPadding(0, 6, 0, 16)
         })
@@ -58,12 +69,8 @@ class MainActivity : Activity() {
             setOnClickListener { requestVpn() }
         })
         root.addView(Button(this).apply {
-            text = "Выключить блокировку"
-            setOnClickListener {
-                stopService(Intent(this@MainActivity, IsolationVpnService::class.java))
-                vpnActive = false
-                updateStatus()
-            }
+            text = "Настроить постоянную работу / выключить VPN"
+            setOnClickListener { showAlwaysOnHelp() }
         })
         root.addView(TextView(this).apply {
             text = "Изолированные приложения"
@@ -110,46 +117,48 @@ class MainActivity : Activity() {
             })
             return
         }
-        blocked.toList().forEach { packageName ->
-            val info = runCatching { packageManager.getApplicationInfo(packageName, 0) }.getOrNull()
-            val label = info?.let { packageManager.getApplicationLabel(it).toString() } ?: packageName
+        blocked.toList().forEach { appPackage ->
+            val info = runCatching { packageManager.getApplicationInfo(appPackage, 0) }.getOrNull()
+            val label = info?.let { packageManager.getApplicationLabel(it).toString() } ?: appPackage
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, 6, 0, 6)
             }
             val title = TextView(this).apply {
-                text = "$label\n$packageName"
+                text = "$label\n$appPackage"
                 textSize = 14f
             }
             row.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
             row.addView(Button(this).apply {
                 text = "Разрешить"
                 setOnClickListener {
-                    blocked.remove(packageName)
+                    blocked.remove(appPackage)
                     saveAndRefresh()
                 }
             })
             row.addView(Button(this).apply {
                 text = "Геолокация"
-                setOnClickListener { openAppSettings(packageName) }
+                setOnClickListener { openAppSettings(appPackage) }
             })
             list.addView(row)
-            val divider = View(this).apply { setBackgroundColor(0xFFE0E3E8.toInt()) }
-            list.addView(divider, LinearLayout.LayoutParams(-1, 1))
+            list.addView(View(this).apply {
+                setBackgroundColor(0xFFE0E3E8.toInt())
+            }, LinearLayout.LayoutParams(-1, 1))
         }
     }
 
-    private fun openAppSettings(packageName: String) {
-        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+    private fun openAppSettings(appPackage: String) {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$appPackage"))
         startActivity(intent)
         Toast.makeText(this, "В разрешениях приложения отключите «Местоположение».", Toast.LENGTH_LONG).show()
     }
 
     private fun saveAndRefresh() {
-        prefs.edit().putStringSet(KEY_BLOCKED, blocked.toSet()).apply()
+        // Persist before asking Android to restart/reconfigure the always-on VPN service.
+        prefs.edit().putStringSet(KEY_BLOCKED, blocked.toSet()).commit()
         renderList()
-        if (vpnActive) startIsolationVpn()
+        if (prefs.getBoolean(KEY_VPN_ENABLED, false)) startIsolationVpn()
     }
 
     private fun requestVpn() {
@@ -169,22 +178,49 @@ class MainActivity : Activity() {
     }
 
     private fun startIsolationVpn() {
-        val intent = Intent(this, IsolationVpnService::class.java).apply {
+        val serviceIntent = Intent(this, IsolationVpnService::class.java).apply {
             action = IsolationVpnService.ACTION_START
             putStringArrayListExtra(IsolationVpnService.EXTRA_PACKAGES, ArrayList(blocked))
         }
-        startForegroundService(intent)
-        vpnActive = true
+        startForegroundService(serviceIntent)
         updateStatus()
     }
 
+    private fun showAlwaysOnHelp() {
+        AlertDialog.Builder(this)
+            .setTitle("Постоянная работа Blocer")
+            .setMessage(
+                "Откройте настройки VPN, выберите Blocer и включите «Постоянная VPN» (Always-on VPN). " +
+                    "После этого Android сам будет запускать фильтр после перезагрузки и восстанавливать его, " +
+                    "если служба будет остановлена.\n\n" +
+                    "Не включайте «Блокировать подключения без VPN» (VPN lockdown): " +
+                    "Blocer блокирует только выбранные приложения, а lockdown может отключить интернет у остальных."
+            )
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Открыть настройки") { _, _ -> openVpnSettings() }
+            .show()
+    }
+
+    private fun openVpnSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Откройте Настройки Android → VPN вручную.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun updateStatus() {
-        status.text = if (vpnActive) "Статус: VPN-фильтр запущен. Выбранные приложения направляются в блокирующий туннель."
-        else "Статус: блокировка выключена."
+        status.text = if (prefs.getBoolean(KEY_VPN_ENABLED, false)) {
+            "Статус: фильтр запущен. Для автозапуска после перезагрузки включите «Постоянная VPN» в настройках Android."
+        } else {
+            "Статус: фильтр выключен."
+        }
     }
 
     companion object {
+        private const val PREFS_NAME = "blocer"
         private const val KEY_BLOCKED = "blocked_packages"
+        private const val KEY_VPN_ENABLED = "vpn_enabled"
         private const val REQUEST_VPN = 701
     }
 }
